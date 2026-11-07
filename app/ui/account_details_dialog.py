@@ -225,10 +225,13 @@ class AccountDetailsDialog(QDialog):
         # nested dialog event loop and leave the previous cards painted on top.
         while box.count() > len(entries):
             item = box.takeAt(box.count() - 1)
-            if item.widget():
-                item.widget().hide()
-                item.widget().setParent(None)
-                item.widget().deleteLater()
+            widget = item.widget()
+            if widget is not None:
+                # Keep the wrapper alive and its Qt parent until deferred
+                # deletion. setParent(None) could destroy it immediately,
+                # leaving item.widget() as None on the next call.
+                widget.hide()
+                widget.deleteLater()
         for index, (title, detail) in enumerate(entries):
             if index < box.count():
                 card = box.itemAt(index).widget()

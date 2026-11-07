@@ -53,3 +53,6 @@ build/ranked-emblems-latest.zip
 build/tft-regalia.json
 # Personal account metadata is encrypted and never committed.
 account-details.dpapi
+league-settings.dpapi
+league-config-backups/
+*.dpapi

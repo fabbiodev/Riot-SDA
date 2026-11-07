@@ -7,9 +7,10 @@ import time
 from PyQt6.QtCore import QObject, QTimer, pyqtSignal
 
 from app.api.client_auth import create_client_session, ClientAuthError
-from app.core.client_switcher import (ClientVault, NativeClient, SwitchError,
-                                      generated_snapshot, capture_current, switch_client, recover)
+from app.core.client_switcher import (ClientVault, NativeClient, SwitchError, ClientSessionRejected,
+                                      generated_snapshot, snapshot_can_restore, capture_current, switch_client, recover)
 from app.core.search import account_key
+from app.api.developer_api import DataError
 
 
 class ClientSessionManager(QObject):
@@ -18,12 +19,13 @@ class ClientSessionManager(QObject):
     failed = pyqtSignal(str)
     _finished = pyqtSignal(dict)
 
-    def __init__(self, sessions, parent=None, enabled=True, vault=None, native=None):
+    def __init__(self, sessions, parent=None, enabled=True, vault=None, native=None, league_settings=None):
         super().__init__(parent)
         self.sessions = sessions
         self.enabled = enabled
         self.vault = vault or ClientVault()
         self.native = native or NativeClient()
+        self.league_settings = league_settings
         self.accounts = []
         self.info = {}
         self.busy = False
@@ -63,7 +65,7 @@ class ClientSessionManager(QObject):
         source = copy.deepcopy(self.sessions.sessions)
         self._run("prepare", accounts, source)
 
-    def launch(self, account):
+    def launch(self, account, preserve_settings=False):
         if self.busy:
             self.failed.emit("Дождитесь завершения подготовки или переключения.")
             return
@@ -71,9 +73,9 @@ class ClientSessionManager(QObject):
             self.failed.emit("Для этого профиля сначала выполните обычный вход в Riot SDA.")
             return
         self._set_info(account, "switching", "Запускаю выбранный аккаунт…")
-        self._run("launch", copy.deepcopy(self.accounts), copy.deepcopy(self.sessions.sessions), copy.deepcopy(account))
+        self._run("launch", copy.deepcopy(self.accounts), copy.deepcopy(self.sessions.sessions), copy.deepcopy(account), preserve_settings)
 
-    def _run(self, operation, accounts, source, selected=None):
+    def _run(self, operation, accounts, source, selected=None, preserve_settings=False):
         self.busy = True
         self.changed.emit()
         attempted = dict(self.attempted)
@@ -106,12 +108,16 @@ class ClientSessionManager(QObject):
                         session = source.get(key, {})
                         generation = session.get("generation")
                         if owner.casefold() in records:
-                            self.vault.files(owner)  # Validate before claiming readiness.
-                            result["statuses"][key] = {"status": "ready", "text": "Сессия Riot Client готова"}
+                            if snapshot_can_restore(self.vault.files(owner)):
+                                result["statuses"][key] = {"status": "ready", "text": "Сессия Riot Client готова"}
+                                continue
+                            # Old generated snapshots lack the SDK's restore
+                            # window. Rebuild through normal owner-checked SSO.
+                        attempt_generation = ((generation, records[owner.casefold()].get("saved_at"))
+                                              if owner.casefold() in records else generation)
+                        if operation == "prepare" and attempted.get(key) == attempt_generation and key in attempted:
                             continue
-                        if operation == "prepare" and attempted.get(key) == generation and key in attempted:
-                            continue
-                        result["attempted"][key] = generation
+                        result["attempted"][key] = attempt_generation
                         expiry = session.get("cookie_expires_at")
                         if (not owner or session.get("puuid", "").casefold() != owner.casefold()
                                 or session.get("status") in ("forgotten", "login")
@@ -141,10 +147,41 @@ class ClientSessionManager(QObject):
                     if selected and not self.cancelled.is_set():
                         if not self._present(selected):
                             raise SwitchError("Выбранный аккаунт был удалён или изменён.")
-                        switch_client(self.native, self.vault, selected, accounts,
-                                      lambda: self.cancelled.is_set() or not self._present(selected))
+                        prepared = None
+                        if preserve_settings:
+                            if self.league_settings is None:
+                                raise SwitchError("Сервис настроек League недоступен. Переключение остановлено.")
+                            prepared = self.league_settings.prepare_switch(selected, accounts, self.native.owner())
+                        cancelled = lambda: self.cancelled.is_set() or not self._present(selected)
+                        try:
+                            switch_client(self.native, self.vault, selected, accounts, cancelled)
+                        except ClientSessionRejected:
+                            # A native refresh grant can be revoked before its local expiry.
+                            # Try one normal SSO exchange; challenges still require user login.
+                            if result["prepared"] or cancelled():
+                                raise
+                            key = account_key(selected)
+                            session = source.get(key, {})
+                            expiry = session.get("cookie_expires_at")
+                            if (session.get("puuid", "").casefold() != str(selected.get("puuid") or "").casefold()
+                                    or session.get("status") in ("forgotten", "login")
+                                    or not session.get("sso", {}).get("ssid")
+                                    or isinstance(expiry, (float, int)) and expiry <= time.time()):
+                                raise SwitchError("Сессия Riot Client отозвана. Для обновления войдите заново в этот аккаунт в Riot SDA.")
+                            tokens = create_client_session(selected, session["sso"])
+                            if cancelled():
+                                raise SwitchError("Переключение отменено.")
+                            self.vault.put(selected["puuid"], generated_snapshot(tokens))
+                            result["prepared"] = True
+                            switch_client(self.native, self.vault, selected, accounts, cancelled)
+                            result["statuses"][key] = {"status": "ready", "text": "Сессия Riot Client обновлена"}
+                        if self.league_settings and prepared:
+                            try:
+                                self.league_settings.commit_switch(selected, prepared)
+                            except DataError:
+                                result["error"] = "Аккаунт переключён, но перенос настроек League не удалось сохранить. Исходная копия сохранена."
                         result["launched"] = account_key(selected)
-            except (SwitchError, ClientAuthError) as exc:
+            except (SwitchError, ClientAuthError, DataError) as exc:
                 result["error"] = str(exc)
             except Exception:
                 result["error"] = "Не удалось подготовить или переключить Riot Client. Прежний вход сохранён."

@@ -308,9 +308,30 @@ class AccountDetailsUiTests(unittest.TestCase):
             self.assertEqual(dialog.apps_box.count(), 2)
         self.manager.put_login(ACCOUNT, {"authorized_apps": [{"name": "Updated"}]})
         self.assertFalse(removed.isVisible())
-        self.assertIsNone(removed.parent())
+        self.assertIsNotNone(removed.parent())
         self.assertEqual(first.title_label.text(), "Updated")
         self.assertEqual(dialog.apps_box.count(), 1)
+        dialog.reject()
+
+    def test_shrinking_settings_lists_without_retained_widget_references(self):
+        self.manager.put_login(ACCOUNT, {"authorized_apps": [{"name": "First"}, {"name": "Second"}],
+                                        "mfa_factors": [{"factor": "email", "status": "enabled"},
+                                                        {"factor": "sms", "status": "disabled"}]})
+        dialog = AccountDetailsDialog(ACCOUNT, self.manager)
+        # Previous coverage kept a Python reference to the removed card,
+        # masking its premature destruction when setParent(None) was called.
+        dialog._fill_rows(dialog.apps_box, [])
+        dialog._fill_rows(dialog.mfa_box, [])
+        self.assertEqual(dialog.apps_box.count(), 0)
+        self.assertEqual(dialog.mfa_box.count(), 0)
+        self.app.processEvents()
+        for _ in range(10):
+            self.manager.put_login(ACCOUNT, {"authorized_apps": [{"name": "New"}],
+                                            "mfa_factors": [{"factor": "email", "status": "enabled"}]})
+            self.manager.put_login(ACCOUNT, {"authorized_apps": [], "mfa_factors": []})
+            self.app.processEvents()
+        self.assertEqual(dialog.apps_box.count(), 0)
+        self.assertEqual(dialog.mfa_box.count(), 1)  # The explicit empty-state row.
         dialog.reject()
 
     def test_country_codes_are_shown_verbatim(self):

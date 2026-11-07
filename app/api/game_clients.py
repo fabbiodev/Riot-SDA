@@ -34,6 +34,7 @@ class LocalClient:
     port: int
     password: str = field(repr=False)
     session: object = field(default_factory=requests.Session, repr=False)
+    config_dir: object = field(default=None, repr=False)
 
     def __post_init__(self):
         if not 1 <= self.port <= 65535 or not self.password:
@@ -46,7 +47,8 @@ class LocalClient:
             name, pid, port, password, protocol = Path(path).read_text(encoding="utf-8").strip().split(":")
             if protocol != "https" or not pid.isdigit():
                 raise ValueError()
-            return cls(int(port), password)
+            directory = Path(path).resolve().parent / "Config" if name == "LeagueClient" else None
+            return cls(int(port), password, config_dir=directory)
         except (OSError, ValueError):
             raise DataError("Клиент не запущен или его lockfile недоступен.") from None
 

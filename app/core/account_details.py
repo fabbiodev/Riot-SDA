@@ -142,6 +142,15 @@ class AccountDetailsManager(QObject):
         self._save()
         self.changed.emit()
 
+    def put_identity(self, account, riot_id):
+        """Update the verified alias without marking all personal details as fresh."""
+        owner = str(account.get("puuid") or "").casefold()
+        record = self.records.get(owner)
+        if record and record.get("riot", {}).get("account_riot_id") != riot_id:
+            record.setdefault("riot", {})["account_riot_id"] = riot_id
+            self._save()
+            self.changed.emit()
+
     def poll(self):
         if not self.enabled or self.stopped or self.jobs or time.monotonic() < self.next_request:
             return

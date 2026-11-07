@@ -60,9 +60,13 @@ from app.core.search import account_key
 from app.core.sessions import SessionManager
 from app.core.session_store import MemorySessionStore
 from app.core.client_sessions import ClientSessionManager
+from app.core.account_browser import AccountBrowserManager
+from app.core.account_identity import AccountIdentityManager
 from app.core.account_details import AccountDetailsManager, MemoryDetailsStore
 from app.api.account_details import extract_details, AccountDetailsError
 from app.ui.account_details_dialog import AccountDetailsDialog
+from app.core.league_settings import LeagueSettingsManager
+from app.ui.league_settings_dialog import LeagueSettingsDialog, ClientLaunchDialog
 from app.api.developer_api import DeveloperApi, DataError
 from app.api.game_clients import fetch_collection
 from app.api.rankings import merge_rankings, rank_region, resolve_rank_region
@@ -98,6 +102,7 @@ class MainWindow(QMainWindow):
         self.sessions = SessionManager(self, store=None if start_services else MemorySessionStore(), autostart=start_services)
         self._profile_sessions = self.sessions.sessions
         self._pending_qr = {}
+        self._pending_portal_login = None
         self._pending_zip_push = set()
         self._qr_scanner = None
         QApplication.instance().aboutToQuit.connect(self._close_qr_scanner)
@@ -126,7 +131,18 @@ class MainWindow(QMainWindow):
         QApplication.instance().aboutToQuit.connect(self.sessions.stop)
         self.toast = Toast(self.dashboard)
 
-        self.client_sessions = ClientSessionManager(self.sessions, self, enabled=start_services)
+        self.account_browser = AccountBrowserManager(self.sessions, self)
+        self.account_browser.opened.connect(lambda key: self.toast.popup("Настройки аккаунта открыты в браузере"))
+        self.account_browser.failed.connect(lambda message: QMessageBox.warning(self, "Браузер Riot", message))
+        self.account_browser.login_required.connect(self._browser_login_required)
+        QApplication.instance().aboutToQuit.connect(self.account_browser.stop)
+
+        self.league_settings = LeagueSettingsManager(self, enabled=start_services)
+        self.league_settings.completed.connect(lambda text: self.toast.popup(text))
+        self.league_settings.failed.connect(lambda text: QMessageBox.warning(self, "Настройки League", text))
+        QApplication.instance().aboutToQuit.connect(self.league_settings.stop)
+        self.client_sessions = ClientSessionManager(self.sessions, self, enabled=start_services,
+                                                    league_settings=self.league_settings.service)
         self.client_sessions.changed.connect(self._update_client_status)
         self.client_sessions.failed.connect(lambda message: QMessageBox.warning(self, "Riot Client", message))
         self.client_sessions.launched.connect(lambda key: self.toast.popup("Riot Client открыт с выбранным аккаунтом"))
@@ -135,6 +151,10 @@ class MainWindow(QMainWindow):
         self.account_details = AccountDetailsManager(self.sessions, self, enabled=start_services,
                                                      store=None if start_services else MemoryDetailsStore())
         QApplication.instance().aboutToQuit.connect(self.account_details.stop)
+
+        self.account_identity = AccountIdentityManager(self.sessions, self, enabled=start_services)
+        self.account_identity.updated.connect(self._on_account_identity)
+        QApplication.instance().aboutToQuit.connect(self.account_identity.stop)
 
         self._populate()
         if start_services:
@@ -199,7 +219,16 @@ class MainWindow(QMainWindow):
         elif action == "export-selected":
             self._export_zip_accounts(selected_only=True)
         elif action == "client-launch":
-            self.client_sessions.launch(account)
+            if self.client_sessions.busy:
+                self.toast.popup("Дождитесь завершения подготовки Riot Client")
+                return
+            if self.dashboard.settings.value("league_show_switch_dialog", False, type=bool):
+                dialog = ClientLaunchDialog(account, self)
+                if dialog.exec() != QDialog.DialogCode.Accepted:
+                    return
+            self.client_sessions.launch(account, preserve_settings=True)
+        elif action == "account-browser":
+            self.account_browser.open(account)
         elif action == "account-details":
             dialog = AccountDetailsDialog(account, self.account_details, self)
             self.account_details.refresh(account)
@@ -254,10 +283,26 @@ class MainWindow(QMainWindow):
             prompt.raise_()
             prompt.activateWindow()
 
+    def _browser_login_required(self, key):
+        account = next((a for a in self.accounts if account_key(a) == key), None)
+        if account is None:
+            return
+        if self._login_busy:
+            self.toast.popup("Дождитесь завершения входа и повторите открытие браузера")
+            return
+        answer = QMessageBox.question(self, "Нужен вход Riot", "Сохранённая сессия для браузера недоступна. "
+            "Войти заново в выбранный аккаунт и открыть его настройки?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes)
+        if answer == QMessageBox.StandardButton.Yes:
+            self._pending_portal_login = (key, account.get("puuid"))
+            self._add_via_login(target=copy.deepcopy(account), refresh_session=True)
+
     def _data_settings(self):
         account = self.dashboard.current_account
         dialog = DataSettingsDialog(self.api_keys, account, self.dashboard.hidden_codes,
                                     self.dashboard.compact, self)
+        dialog.league_settings_button.clicked.connect(lambda: LeagueSettingsDialog(
+            self.league_settings, copy.deepcopy(self.accounts), dialog).exec())
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return False
         self.api_keys = {"lol": dialog.lol_key.text().strip(), "tft": dialog.tft_key.text().strip(),
@@ -596,11 +641,54 @@ class MainWindow(QMainWindow):
     def _populate(self):
         self._pending_zip_push.intersection_update(account_key(a) for a in self.accounts)
         self.sessions.sync_accounts(self.accounts)
+        self.account_browser.set_accounts(self.accounts)
         self._update_session_status()
         self.dashboard.set_accounts(self.accounts)
         self.client_sessions.set_accounts(self.accounts)
+        self.league_settings.set_accounts(self.accounts)
         self.account_details.set_accounts(self.accounts)
+        self.account_identity.set_accounts(self.accounts)
         self._update_client_status()
+
+    def _on_account_identity(self, result):
+        account = next((a for a in self.accounts if account_key(a) == result["key"]), None)
+        record = self._profile_sessions.get(result["key"], {})
+        if (account is None or account.get("puuid") != result["owner"]
+                or account.get("name") != result["lookup_name"]
+                or record.get("generation") != result["generation"]
+                or record.get("status") in ("login", "forgotten")):
+            return
+        data = result["data"]
+        old_name, old_region = account.get("name"), account.get("league_region")
+        name, region = data.get("riot_id"), data.get("league_region")
+        renamed = bool(name and name != old_name)
+        moved = bool(region and region != old_region)
+        if not renamed and not moved:
+            return
+        if renamed:
+            account["name"] = name
+            for profile in account.get("games", {}).values():
+                if isinstance(profile, dict):
+                    profile["riot_id"] = name
+            self.account_details.put_identity(account, name)
+        if region:
+            account["league_region"] = region
+            profile = account.setdefault("games", {}).setdefault("lol", {})
+            if profile.get("region") and profile["region"] != region:
+                profile.pop("ranks", None)
+                profile.pop("api_puuid", None)
+                profile.pop("api_region", None)
+            profile["region"] = region
+            if not account.get("api_routes", {}).get("lol_manual"):
+                account.setdefault("api_routes", {})["lol"] = region
+        save_accounts(self.accounts)
+        self._populate()
+        if renamed:
+            self.toast.popup("Riot ID обновлён: " + name)
+        elif moved:
+            self.toast.popup("Сервер League обновлён: " + region)
+        if self._rank_auto_enabled:
+            self._queue_rank_refresh([account])
 
     def _update_client_status(self):
         self.dashboard.client_session_info = dict(self.client_sessions.info)
@@ -863,6 +951,8 @@ class MainWindow(QMainWindow):
 
     def _on_login_result(self, result):
         self._login_busy = False
+        pending_portal = self._pending_portal_login
+        self._pending_portal_login = None
         kind = result.get("kind")
         if kind == "cancelled":
             return
@@ -886,6 +976,9 @@ class MainWindow(QMainWindow):
                 self.dashboard.selected_key = account_key(account)
                 self._save_and_refresh()
             self.sessions.put(account, result["qr_session"], result.get("cookie_expires_at"))
+            if pending_portal == (account_key(account), account.get("puuid")):
+                self.account_browser.set_accounts(self.accounts)
+                self.account_browser.open(account)
             self.account_details.put_login(account, result.get("personal_details", {}))
             if self._rank_auto_enabled:
                 self._queue_rank_refresh([account])

@@ -2,7 +2,7 @@ import os
 import sys
 import json
 
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtWidgets import QApplication, QMessageBox
 from PyQt6.QtGui import QIcon, QPixmap
 
 from app.styles import load_stylesheet, load_font, configure_rendering
@@ -68,6 +68,16 @@ def main():
         check_details.set_accounts([check_account])
         check_details.put_login(check_account, {"email": "synthetic@example.invalid", "email_verified": True})
         check_dialog = AccountDetailsDialog(check_account, check_details)
+        check_details.put_login(check_account, {"authorized_apps": [{"name": "Synthetic one"}, {"name": "Synthetic two"}],
+                                               "mfa_factors": [{"factor": "email", "status": "enabled"},
+                                                               {"factor": "sms", "status": "disabled"}]})
+        check_details.put_login(check_account, {"authorized_apps": [], "mfa_factors": []})
+        from app.core.league_settings import LeagueSettingsManager
+        from app.ui.league_settings_dialog import LeagueSettingsDialog, ClientLaunchDialog
+        check_league = LeagueSettingsManager(enabled=False)
+        check_league.set_accounts([check_account])
+        check_league_dialog = LeagueSettingsDialog(check_league, [check_account])
+        check_launch_dialog = ClientLaunchDialog(check_account)
         from app.core.account_archive import archive_bytes, FORMAT
         import io
         import pyzipper
@@ -92,20 +102,39 @@ def main():
                    "rank_cards": sorted(dashboard.rank_values),
                    "session_ui": bool(dashboard.session_label), "session_dpapi": protected_sessions,
                    "client_switch_ui": bool(dashboard.launch_button),
+                   "league_settings_ui": bool(check_league_dialog.capture_button) and bool(check_launch_dialog.preserve_note.text()),
                    "account_details_ui": bool(dashboard.details_button),
+                   "account_browser_ui": bool(dashboard.browser_action),
                    "account_settings_tabs": check_dialog.tabs.count() == 3,
+                   "account_settings_refresh": check_dialog.apps_box.count() == 0 and check_dialog.mfa_box.count() == 1,
                    "email_default_masked": "synthetic@" not in check_dialog.email_value.text(),
                    "zip_aes": zip_aes,
                    "rank_assets": all(not QPixmap(resource_path(f"app/assets/ranks/{product}-{tier}.png")).isNull()
                                       for product in ("lol", "tft") for tier in TIERS),
                    "tls": QSslSocket.supportsSsl()}
         summary["ok"] = summary["ok"] and all(summary[field] for field in (
-            "font_antialias", "account_search", "inventory_search", "artwork_delegate", "inventory_grid", "rank_assets", "session_ui", "session_dpapi", "client_switch_ui", "account_details_ui", "account_settings_tabs", "email_default_masked", "zip_aes", "tls"))
+            "font_antialias", "account_search", "inventory_search", "artwork_delegate", "inventory_grid", "rank_assets", "session_ui", "session_dpapi", "client_switch_ui", "league_settings_ui", "account_details_ui", "account_browser_ui", "account_settings_tabs", "account_settings_refresh", "email_default_masked", "zip_aes", "tls"))
+        check_league_dialog.reject()
+        check_launch_dialog.reject()
+        check_league.stop()
         check_dialog.reject()
         check_details.stop()
         check_sessions.stop()
         Path(sys.argv[index + 1]).write_text(json.dumps(summary), encoding="utf-8")
         return
+    from app.core.application_lock import ApplicationLock
+    guard = ApplicationLock()
+    try:
+        acquired = guard.acquire()
+    except OSError as exc:
+        QMessageBox.warning(None, "Riot SDA", str(exc))
+        return
+    if not acquired:
+        QMessageBox.information(None, "Riot SDA", "Приложение уже запущено. Откройте его через значок в трее.")
+        return
+    # Keep the mutex until Python has joined non-daemon workers, after Qt quits.
+    import atexit
+    atexit.register(guard.close)
     app.setQuitOnLastWindowClosed(False)
     win = MainWindow()
     win.show()

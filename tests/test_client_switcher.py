@@ -7,6 +7,7 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
+import yaml
 from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -15,8 +16,10 @@ from PyQt6.QtWidgets import QApplication
 from PyQt6.QtTest import QTest
 
 from app.api.client_auth import create_client_session, ClientAuthError, ClientLoginRequired, SCOPES, DESKTOP_SCOPES
+from app.api.developer_api import DataError
 from app.core.client_switcher import (ClientVault, NativeClient, SwitchError, generated_snapshot,
-                                      private_owner, switch_client, recover, capture_current, PRIVATE_FILES)
+                                      private_owner, snapshot_can_restore, switch_client, recover, capture_current, PRIVATE_FILES,
+                                      ClientSessionRejected)
 from app.core.client_sessions import ClientSessionManager
 from app.core.sessions import SessionManager
 from app.core.session_store import MemorySessionStore
@@ -141,7 +144,9 @@ class FakeNative:
         self.restores.append(dict(files))
     def launch(self): self.running = True
     def wait_owner(self, owner, cancelled=lambda: False):
-        if self.fail_wait or cancelled() or self.owner() != owner:
+        if self.fail_wait:
+            raise ClientSessionRejected("synthetic login screen")
+        if cancelled() or self.owner() != owner:
             raise SwitchError("synthetic restore denied")
 
 
@@ -159,6 +164,44 @@ class VaultAndSwitchTests(unittest.TestCase):
         self.assertNotIn(b"synthetic-refresh", self.vault.path.read_bytes())
         self.vault.save_recovery({})
         self.assertEqual(self.vault.recovery_files(), {})
+
+    def test_new_snapshots_have_a_conservative_restore_window_and_legacy_ones_need_repair(self):
+        minted = tokens()
+        files = generated_snapshot(minted)
+        auth = yaml.safe_load(files[PRIVATE_FILES[0]])['psl']['authorization']['riot-client']
+        self.assertGreater(auth['max_duration_between_restores'], 0)
+        self.assertLessEqual(auth['max_duration_between_restores'], 3600)
+        self.assertTrue(snapshot_can_restore(files, now=minted['created_at']))
+        self.assertFalse(snapshot_can_restore(files, now=minted['created_at'] + 3601))
+        del auth['max_duration_between_restores']
+        legacy = {PRIVATE_FILES[0]:json.dumps({'psl':{'authorization':{'riot-client':auth}}}).encode()}
+        self.assertFalse(snapshot_can_restore(legacy))
+        self.vault.put(ACCOUNT['puuid'], legacy)
+        with self.assertRaises(SwitchError):
+            switch_client(self.native, self.vault, ACCOUNT, [ACCOUNT, OTHER])
+        self.assertTrue(self.native.running)
+        self.assertEqual(self.native.restores, [])
+
+    def test_modern_confirmed_psl_owner_is_recognized_but_cached_login_owner_is_not(self):
+        native = NativeClient()
+        for state in ['Authorized', 'PendingProductContext']:
+            with self.subTest(state=state), patch.object(native, 'get', side_effect=[{},
+                    {'puuid':ACCOUNT['puuid'], 'loginState':state, 'actionRequired':False}]):
+                self.assertEqual(native.owner(), ACCOUNT['puuid'])
+        for data in [
+            {'puuid':ACCOUNT['puuid'], 'loginState':'PendingLoginStrategy'},
+            {'puuid':ACCOUNT['puuid'], 'loginState':'Authorized', 'actionRequired':True},
+            {'puuid':ACCOUNT['puuid'], 'loginState':'Authorized', 'errorCode':'auth_failure'},
+            {},
+        ]:
+            with self.subTest(data=data), patch.object(native, 'get', side_effect=[{},data]):
+                self.assertEqual(native.owner(), '')
+
+    def test_legacy_rso_owner_still_has_priority(self):
+        native = NativeClient()
+        with patch.object(native, 'get', return_value={'subject':ACCOUNT['puuid']}) as get:
+            self.assertEqual(native.owner(), ACCOUNT['puuid'])
+        get.assert_called_once_with('/rso-auth/v1/authorization')
 
     def test_wrong_owner_and_path_traversal_are_rejected_before_writes(self):
         with self.assertRaises(SwitchError): self.vault.put(OTHER["puuid"], self.target)
@@ -188,6 +231,33 @@ class VaultAndSwitchTests(unittest.TestCase):
             switch_client(self.native, self.vault, ACCOUNT, [ACCOUNT, OTHER], cancelled=lambda: True)
         self.assertEqual(self.native.files, original)
         self.assertIsNone(self.vault.recovery_files())
+        self.assertIsNotNone(self.vault.files(ACCOUNT["puuid"]))
+
+    def test_non_authentication_failure_does_not_invalidate_a_saved_session(self):
+        with patch.object(self.native, "wait_owner", side_effect=SwitchError("startup timed out")), self.assertRaises(SwitchError):
+            switch_client(self.native, self.vault, ACCOUNT, [ACCOUNT, OTHER])
+        self.assertIsNotNone(self.vault.files(ACCOUNT["puuid"]))
+        self.assertEqual(self.native.owner(), OTHER["puuid"])
+
+    def test_stable_login_screen_is_distinguished_from_startup_and_timeout(self):
+        native = NativeClient()
+        clock = [0.0]
+        def sleep(delay): clock[0] += delay
+        with patch.object(native, "owner", return_value=""), \
+                patch.object(native, "get", return_value={"loginState": "PendingLoginStrategy"}), \
+                patch("app.core.client_switcher.time.monotonic", side_effect=lambda: clock[0]), \
+                patch("app.core.client_switcher.time.sleep", side_effect=sleep), \
+                self.assertRaises(ClientSessionRejected):
+            native.wait_owner(ACCOUNT["puuid"])
+        self.assertGreaterEqual(clock[0], 5)
+        clock[0] = 0
+        with patch.object(native, "owner", return_value=""), \
+                patch.object(native, "get", return_value={"loginState": "PendingPersistenceInitialization"}), \
+                patch("app.core.client_switcher.time.monotonic", side_effect=lambda: clock[0]), \
+                patch("app.core.client_switcher.time.sleep", side_effect=sleep), \
+                self.assertRaises(SwitchError) as exc:
+            native.wait_owner(ACCOUNT["puuid"], timeout=7)
+        self.assertNotIsInstance(exc.exception, ClientSessionRejected)
 
     def test_partial_sdk_write_is_not_saved_as_a_session(self):
         with self.assertRaises(SwitchError): private_owner({PRIVATE_FILES[0]: b"psl:"})
@@ -264,6 +334,22 @@ class ClientManagerTests(unittest.TestCase):
             switch.assert_called_once()
             self.assertEqual(switch.call_args.args[2], ACCOUNT)
 
+    def test_legacy_snapshot_is_rebuilt_even_if_that_sso_generation_was_already_prepared(self):
+        legacy = generated_snapshot(tokens())
+        doc = yaml.safe_load(legacy[PRIVATE_FILES[0]])
+        del doc['psl']['authorization']['riot-client']['max_duration_between_restores']
+        legacy[PRIVATE_FILES[0]] = json.dumps(doc).encode()
+        self.manager.vault.put(ACCOUNT['puuid'], legacy)
+        key = account_key(ACCOUNT)
+        self.manager.attempted[key] = self.sessions.sessions[key]['generation']
+        with patch('app.core.client_sessions.create_client_session', return_value=tokens()) as create:
+            self.manager.enabled = True
+            self.manager.poll()
+            self.wait_done()
+            create.assert_called_once()
+        self.assertTrue(snapshot_can_restore(self.manager.vault.files(ACCOUNT['puuid'])))
+        self.assertEqual(self.manager.info[key]['status'], 'ready')
+
     def test_deleted_account_during_exchange_is_not_saved_or_launched(self):
         def mint(*args):
             self.manager.set_accounts([])
@@ -279,9 +365,135 @@ class ClientManagerTests(unittest.TestCase):
         win = MainWindow(accounts=[copy.deepcopy(ACCOUNT), copy.deepcopy(OTHER)], start_services=False)
         self.addCleanup(win.deleteLater)
         self.addCleanup(win.timer.stop)
-        with patch.object(win.client_sessions, "launch") as launch:
+        with patch.object(win.client_sessions, "launch") as launch, \
+                patch("app.ui.main_window.ClientLaunchDialog") as dialog, \
+                patch.object(win.dashboard.settings, "value", return_value=True):
+            dialog.return_value.exec.return_value = 1
             win._dashboard_action("client-launch")
-            launch.assert_called_once_with(win.dashboard.current_account)
+            launch.assert_called_once_with(win.dashboard.current_account, preserve_settings=True)
         win.client_sessions.busy = True
         win._update_client_status()
         self.assertFalse(win.dashboard.launch_button.isEnabled())
+
+    def test_switch_dialog_is_hidden_by_default_and_settings_are_always_preserved(self):
+        win = MainWindow(accounts=[copy.deepcopy(ACCOUNT)], start_services=False)
+        self.addCleanup(win.deleteLater)
+        self.addCleanup(win.timer.stop)
+        with tempfile.TemporaryDirectory() as directory:
+            from PyQt6.QtCore import QSettings
+            win.dashboard.settings = QSettings(str(Path(directory) / "switch.ini"), QSettings.Format.IniFormat)
+            # The old preference cannot disable automatic preservation anymore.
+            win.dashboard.settings.setValue("league_preserve_settings", False)
+            with patch.object(win.client_sessions, "launch") as launch, \
+                    patch("app.ui.main_window.ClientLaunchDialog") as dialog:
+                win._dashboard_action("client-launch")
+                dialog.assert_not_called()
+                launch.assert_called_once_with(win.dashboard.current_account, preserve_settings=True)
+
+    def test_optional_confirmation_can_cancel_without_switching_or_changing_settings(self):
+        win = MainWindow(accounts=[copy.deepcopy(ACCOUNT)], start_services=False)
+        self.addCleanup(win.deleteLater)
+        self.addCleanup(win.timer.stop)
+        with patch.object(win.dashboard.settings, "value", return_value=True), \
+                patch.object(win.client_sessions, "launch") as launch, \
+                patch("app.ui.main_window.ClientLaunchDialog") as dialog:
+            dialog.return_value.exec.return_value = 0
+            win._dashboard_action("client-launch")
+            launch.assert_not_called()
+
+    def test_preserving_settings_commits_only_after_successful_switch(self):
+        service = Mock()
+        service.prepare_switch.return_value = {"snapshot": "synthetic-settings"}
+        self.manager.league_settings = service
+        with patch("app.core.client_sessions.create_client_session", return_value=tokens()), \
+                patch("app.core.client_sessions.switch_client") as switch:
+            self.manager.launch(ACCOUNT, preserve_settings=True)
+            self.wait_done()
+            switch.assert_called_once()
+            service.prepare_switch.assert_called_once()
+            service.commit_switch.assert_called_once_with(ACCOUNT, service.prepare_switch.return_value)
+        service.reset_mock()
+        with patch("app.core.client_sessions.switch_client", side_effect=SwitchError("denied")):
+            self.manager.launch(ACCOUNT, preserve_settings=True)
+            self.wait_done()
+            service.commit_switch.assert_not_called()
+
+    def test_no_preservation_does_not_read_or_queue_settings(self):
+        self.manager.league_settings = Mock()
+        with patch("app.core.client_sessions.create_client_session", return_value=tokens()), \
+                patch("app.core.client_sessions.switch_client"):
+            self.manager.launch(ACCOUNT, preserve_settings=False)
+            self.wait_done()
+        self.manager.league_settings.prepare_switch.assert_not_called()
+        self.manager.league_settings.commit_switch.assert_not_called()
+
+    def test_settings_capture_failure_leaves_client_untouched(self):
+        self.manager.league_settings = Mock()
+        self.manager.league_settings.prepare_switch.side_effect = DataError("cannot save settings")
+        with patch("app.core.client_sessions.create_client_session", return_value=tokens()), \
+                patch("app.core.client_sessions.switch_client") as switch:
+            self.manager.launch(ACCOUNT, preserve_settings=True)
+            self.wait_done()
+            switch.assert_not_called()
+            self.manager.league_settings.commit_switch.assert_not_called()
+
+    def test_rejected_cached_session_refreshes_once_and_retries_automatically(self):
+        self.manager.vault.put(ACCOUNT["puuid"], generated_snapshot(tokens()))
+        with patch("app.core.client_sessions.create_client_session", return_value=tokens()) as create, \
+                patch("app.core.client_sessions.switch_client", side_effect=[ClientSessionRejected("revoked"), None]) as switch:
+            self.manager.launch(ACCOUNT)
+            self.wait_done()
+            create.assert_called_once()
+            self.assertEqual(switch.call_count, 2)
+            self.assertEqual(self.manager.info[account_key(ACCOUNT)]["status"], "ready")
+
+    def test_rejection_of_newly_created_session_does_not_loop(self):
+        with patch("app.core.client_sessions.create_client_session", return_value=tokens()) as create, \
+                patch("app.core.client_sessions.switch_client", side_effect=ClientSessionRejected("new rejected")) as switch:
+            self.manager.launch(ACCOUNT)
+            self.wait_done()
+            create.assert_called_once()
+            switch.assert_called_once()
+            self.assertEqual(self.manager.info[account_key(ACCOUNT)]["status"], "error")
+
+    def test_real_switch_rollback_and_retry_commit_settings_only_after_confirmed_success(self):
+        self.native.files = generated_snapshot(tokens(OTHER["puuid"]))
+        self.native.running = True
+        self.manager.set_accounts([ACCOUNT, OTHER])
+        self.manager.vault.put(ACCOUNT["puuid"], generated_snapshot(tokens()))
+        settings = self.manager.league_settings = Mock()
+        with patch("app.core.client_sessions.create_client_session", return_value=tokens()) as create, \
+                patch.object(self.native, "wait_owner", side_effect=[ClientSessionRejected("revoked"), None]) as wait:
+            self.manager.launch(ACCOUNT, preserve_settings=True)
+            self.wait_done()
+            create.assert_called_once()
+            self.assertEqual(wait.call_count, 2)
+        self.assertEqual(self.native.owner(), ACCOUNT["puuid"])
+        self.assertIsNone(self.manager.vault.recovery_files())
+        self.assertEqual(len(self.native.restores), 3)  # Rejected target, rollback, fresh target.
+        settings.prepare_switch.assert_called_once()
+        settings.commit_switch.assert_called_once()
+
+    def test_timeout_does_not_refresh_and_revoked_sso_requires_normal_login(self):
+        self.manager.vault.put(ACCOUNT["puuid"], generated_snapshot(tokens()))
+        with patch("app.core.client_sessions.create_client_session") as create, \
+                patch("app.core.client_sessions.switch_client", side_effect=SwitchError("startup timeout")):
+            self.manager.launch(ACCOUNT)
+            self.wait_done()
+            create.assert_not_called()
+        with patch("app.core.client_sessions.create_client_session", side_effect=ClientLoginRequired("interactive login required")) as create, \
+                patch("app.core.client_sessions.switch_client", side_effect=ClientSessionRejected("revoked")) as switch:
+            self.manager.launch(ACCOUNT)
+            self.wait_done()
+            create.assert_called_once()
+            switch.assert_called_once()
+            self.assertEqual(self.manager.info[account_key(ACCOUNT)]["status"], "error")
+
+    def test_forgotten_source_is_not_used_for_automatic_retry(self):
+        self.manager.vault.put(ACCOUNT["puuid"], generated_snapshot(tokens()))
+        self.sessions.forget(ACCOUNT)
+        with patch("app.core.client_sessions.create_client_session") as create, \
+                patch("app.core.client_sessions.switch_client", side_effect=ClientSessionRejected("revoked")):
+            self.manager.launch(ACCOUNT)
+            self.wait_done()
+            create.assert_not_called()

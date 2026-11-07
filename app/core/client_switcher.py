@@ -4,6 +4,7 @@ import base64
 import ctypes
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -31,6 +32,10 @@ MAX_FILE = 1024 * 1024
 
 class SwitchError(Exception):
     pass
+
+
+class ClientSessionRejected(SwitchError):
+    """The client booted but returned to its interactive login state."""
 
 
 def atomic_write(path, data):
@@ -75,8 +80,15 @@ def private_owner(files):
 def generated_snapshot(tokens):
     # These fields match the modern installed Riot Client's persistence schema.
     stamp = int(tokens["created_at"] * 1000)
+    expires = (decode_jwt_payload(tokens.get("id_token", "")) or {}).get("exp")
+    if type(expires) not in (int, float) or not math.isfinite(expires) or expires <= tokens["created_at"]:
+        raise SwitchError("Riot не предоставил действующую сессию клиента.")
     auth = {"claims": [], "id_token": tokens["id_token"], "refresh_token": tokens["refresh_token"],
             "is_dpop_bound": False, "last_token_creation_time": stamp, "original_token_creation_time": stamp,
+            # The SDK skips snapshots without a restore window. A new grant
+            # uses only its server-issued ID token lifetime; the SDK's own
+            # policy is captured after login. No long refresh TTL is invented.
+            "max_duration_between_restores": max(1, int(expires - tokens["created_at"])),
             "refresh_token_write_count": 0, "refresh_tokens_session_id": str(uuid.uuid4()),
             "scopes": tokens["scopes"]}
     files = {PRIVATE_FILES[0]: json.dumps({"psl": {"authorization": {"riot-client": auth}},
@@ -84,6 +96,18 @@ def generated_snapshot(tokens):
     if private_owner(files).casefold() != str(tokens["puuid"]).casefold():
         raise SwitchError("Сессия создана для другого аккаунта.")
     return files
+
+
+def snapshot_can_restore(files, now=None):
+    """Reject incomplete snapshots and expired local restore windows."""
+    try:
+        auth = yaml.safe_load(files[PRIVATE_FILES[0]])["psl"]["authorization"]["riot-client"]
+        duration, stamp = auth.get("max_duration_between_restores"), auth.get("last_token_creation_time")
+        if any(type(v) not in (int, float) or not math.isfinite(v) or v <= 0 for v in (duration, stamp)):
+            return False
+        return (time.time() if now is None else now) - stamp / 1000 < duration
+    except (KeyError, TypeError, AttributeError, ValueError, yaml.YAMLError):
+        return False
 
 
 class ClientVault:
@@ -220,7 +244,15 @@ class NativeClient:
 
     def owner(self):
         result = self.get("/rso-auth/v1/authorization")
-        return str(result.get("subject") or "") if isinstance(result, dict) else ""
+        owner = str(result.get("subject") or "") if isinstance(result, dict) else ""
+        if owner:
+            return owner
+        # A cached PUUID in a login/error state is not proof of a valid login.
+        session = self.get("/player-session-lifecycle/v1/session")
+        if (isinstance(session, dict) and session.get("loginState") in ("Authorized", "PendingProductContext")
+                and not session.get("actionRequired") and not session.get("errorCode")):
+            return str(session.get("puuid") or "")
+        return ""
 
     def read_files(self):
         result = {}
@@ -311,6 +343,7 @@ class NativeClient:
 
     def wait_owner(self, owner, cancelled=lambda: False, timeout=45):
         deadline = time.monotonic() + timeout
+        login_since = None
         while time.monotonic() < deadline:
             if cancelled():
                 raise SwitchError("Переключение отменено.")
@@ -319,8 +352,17 @@ class NativeClient:
                 if current.casefold() != str(owner).casefold():
                     raise SwitchError("Riot Client вошёл в другой аккаунт. Восстанавливаю прежнюю сессию.")
                 return
+            session = self.get("/player-session-lifecycle/v1/session")
+            if isinstance(session, dict) and session.get("loginState") == "PendingLoginStrategy":
+                # This state can occur briefly during boot; require it to settle.
+                if login_since is None:
+                    login_since = time.monotonic()
+                elif time.monotonic() - login_since >= 5:
+                    raise ClientSessionRejected("Riot Client запросил новый вход вместо сохранённой сессии.")
+            else:
+                login_since = None
             time.sleep(0.5)
-        raise SwitchError("Riot Client не восстановил вход. Обновите вход в Riot SDA и повторите.")
+        raise SwitchError(f"Riot Client не подтвердил вход за {timeout:g} секунд. Проверьте соединение и повторите запуск.")
 
 
 def capture_current(native, vault, accounts):
@@ -363,6 +405,8 @@ def switch_client(native, vault, account, accounts, cancelled=lambda: False):
     target = vault.files(owner)
     if not owner or not target:
         raise SwitchError("Сессия Riot Client ещё не создана для этого аккаунта.")
+    if not snapshot_can_restore(target):
+        raise SwitchError("Сохранённая сессия клиента устарела. Обновите вход в Riot SDA.")
     native.locate()
     if native.game_running():
         raise SwitchError("Закройте игру перед переключением аккаунта.")
@@ -384,7 +428,7 @@ def switch_client(native, vault, account, accounts, cancelled=lambda: False):
         native.wait_owner(owner, cancelled)
         capture_current(native, vault, accounts)
         vault.clear_recovery()
-    except Exception:
+    except Exception as exc:
         try:
             native.stop()
             native.restore(original)
@@ -392,5 +436,9 @@ def switch_client(native, vault, account, accounts, cancelled=lambda: False):
             vault.clear_recovery()
         except Exception:
             raise SwitchError("Переключение не завершено. Прежняя сессия защищена; восстановление будет повторено при запуске.") from None
-        vault.remove(owner)  # A rejected snapshot must not shadow a refreshed SSO forever.
-        raise SwitchError("Riot Client не принял сессию. Прежний вход восстановлен; обновите вход в Riot SDA.") from None
+        if isinstance(exc, ClientSessionRejected):
+            vault.remove(owner)  # A rejected snapshot must not shadow a refreshed SSO forever.
+            raise ClientSessionRejected("Riot Client отклонил сохранённую сессию. Данные прежнего входа восстановлены.") from None
+        if isinstance(exc, SwitchError):
+            raise SwitchError(str(exc) + " Данные прежнего входа восстановлены.") from None
+        raise SwitchError("Не удалось переключить Riot Client. Данные прежнего входа восстановлены.") from None

@@ -80,6 +80,10 @@ class SessionManager(QObject):
                 self.sessions.pop(key)
                 changed = True
         for key, account in owners.items():
+            record = self.sessions.get(key)
+            if same_owner(account, record) and record.get("name") != account.get("name"):
+                record["name"] = account.get("name")
+                changed = True
             # Existing authenticator accounts can seed the protected QR vault.
             # A forgotten/revoked session is never silently imported again.
             if key not in self.sessions and account.get("puuid") and (account.get("sso") or {}).get("ssid"):
