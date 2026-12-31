@@ -111,7 +111,7 @@ def snapshot_can_restore(files, now=None):
 
 
 class ClientVault:
-    """Never included in account exports; bytes are DPAPI protected at rest."""
+    """Local bytes are DPAPI protected; portable exports require ZIP AES-256."""
     def __init__(self, directory=None):
         self.directory = Path(directory or APPDATA_DIR)
         self.path = self.directory / "client-sessions.dpapi"
@@ -132,7 +132,10 @@ class ClientVault:
 
     def _write(self, path, payload):
         try:
-            atomic_write(path, _dpapi(json.dumps({"version": 1, **payload}).encode()))
+            encrypted = _dpapi(json.dumps({"version": 1, **payload}).encode())
+            if len(encrypted) > 32 * MAX_FILE:
+                raise SwitchError("Сессии Riot Client слишком велики для одного хранилища. Импортируйте меньше аккаунтов.")
+            atomic_write(path, encrypted)
         except (OSError, VaultError):
             raise SwitchError("Не удалось сохранить защищённую сессию Riot Client.") from None
 
@@ -172,10 +175,14 @@ class ClientVault:
         return files
 
     def put(self, owner, files):
-        if private_owner(files).casefold() != str(owner).casefold():
-            raise SwitchError("Нельзя сохранить чужую сессию в выбранный профиль.")
+        self.put_many({owner: files})
+
+    def put_many(self, sessions):
         records = self.records()
-        records[str(owner).casefold()] = {"saved_at": time.time(), "files": self.encode_files(files)}
+        for owner, files in sessions.items():
+            if private_owner(files).casefold() != str(owner).casefold():
+                raise SwitchError("Нельзя сохранить чужую сессию в выбранный профиль.")
+            records[str(owner).casefold()] = {"saved_at": time.time(), "files": self.encode_files(files)}
         self._write(self.path, {"sessions": records})
 
     def remove(self, owner):
@@ -396,7 +403,6 @@ def recover(native, vault):
     native.stop()
     native.restore(files)
     vault.clear_recovery()
-    native.launch()
     return True
 
 
@@ -432,13 +438,15 @@ def switch_client(native, vault, account, accounts, cancelled=lambda: False):
         try:
             native.stop()
             native.restore(original)
-            native.launch()
             vault.clear_recovery()
         except Exception:
             raise SwitchError("Переключение не завершено. Прежняя сессия защищена; восстановление будет повторено при запуске.") from None
         if isinstance(exc, ClientSessionRejected):
-            vault.remove(owner)  # A rejected snapshot must not shadow a refreshed SSO forever.
-            raise ClientSessionRejected("Riot Client отклонил сохранённую сессию. Данные прежнего входа восстановлены.") from None
+            vault.remove(owner)
+            raise ClientSessionRejected(
+                "Riot отклонил сохранённый вход. Неудачный запуск закрыт, данные прежнего входа восстановлены. "
+                "Войдите в выбранный аккаунт через официальный Riot Client."
+            ) from None
         if isinstance(exc, SwitchError):
             raise SwitchError(str(exc) + " Данные прежнего входа восстановлены.") from None
         raise SwitchError("Не удалось переключить Riot Client. Данные прежнего входа восстановлены.") from None

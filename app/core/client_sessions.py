@@ -156,25 +156,11 @@ class ClientSessionManager(QObject):
                         try:
                             switch_client(self.native, self.vault, selected, accounts, cancelled)
                         except ClientSessionRejected:
-                            # A native refresh grant can be revoked before its local expiry.
-                            # Try one normal SSO exchange; challenges still require user login.
-                            if result["prepared"] or cancelled():
-                                raise
                             key = account_key(selected)
-                            session = source.get(key, {})
-                            expiry = session.get("cookie_expires_at")
-                            if (session.get("puuid", "").casefold() != str(selected.get("puuid") or "").casefold()
-                                    or session.get("status") in ("forgotten", "login")
-                                    or not session.get("sso", {}).get("ssid")
-                                    or isinstance(expiry, (float, int)) and expiry <= time.time()):
-                                raise SwitchError("Сессия Riot Client отозвана. Для обновления войдите заново в этот аккаунт в Riot SDA.")
-                            tokens = create_client_session(selected, session["sso"])
-                            if cancelled():
-                                raise SwitchError("Переключение отменено.")
-                            self.vault.put(selected["puuid"], generated_snapshot(tokens))
-                            result["prepared"] = True
-                            switch_client(self.native, self.vault, selected, accounts, cancelled)
-                            result["statuses"][key] = {"status": "ready", "text": "Сессия Riot Client обновлена"}
+                            # The client discarded the rejected snapshot. Do not
+                            # immediately recreate it from the same sign-in in a poll.
+                            result["attempted"][key] = source.get(key, {}).get("generation")
+                            raise
                         if self.league_settings and prepared:
                             try:
                                 self.league_settings.commit_switch(selected, prepared)

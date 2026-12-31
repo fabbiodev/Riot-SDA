@@ -18,9 +18,9 @@ class ArchiveExportDialog(QDialog):
         title = QLabel("Резервная копия аккаунтов")
         title.setObjectName("dialogTitle")
         root.addWidget(title)
-        note = QLabel("В ZIP сохраняются профили, коллекции, данные 2FA и доступные сессии входа. "
-                      "Без пароля их сможет прочитать любой, у кого есть архив. "
-                      "Личные заметки и сведения из окна «Об аккаунте» в архив не включаются.")
+        note = QLabel("В ZIP сохраняются профили, коллекции и данные 2FA. "
+                      "Сессии входа и Riot Client можно включить в архив с паролем. "
+                      "После переноса Riot может запросить повторный вход.")
         note.setWordWrap(True)
         root.addWidget(note)
         form = QFormLayout()
@@ -36,6 +36,9 @@ class ArchiveExportDialog(QDialog):
         self.protect = QCheckBox("Защитить ZIP паролем")
         self.protect.setChecked(True)
         form.addRow(self.protect)
+        self.include_sessions = QCheckBox("Включить сессии входа и Riot Client")
+        self.include_sessions.setChecked(True)
+        form.addRow(self.include_sessions)
         self.password = QLineEdit()
         self.confirm = QLineEdit()
         for edit in (self.password, self.confirm):
@@ -45,6 +48,7 @@ class ArchiveExportDialog(QDialog):
         form.addRow("Повторите пароль", self.confirm)
         self.protect.toggled.connect(self.password.setEnabled)
         self.protect.toggled.connect(self.confirm.setEnabled)
+        self.protect.toggled.connect(self._protection_changed)
         root.addLayout(form)
         self.error = QLabel("")
         self.error.setTextFormat(Qt.TextFormat.PlainText)
@@ -74,6 +78,11 @@ class ArchiveExportDialog(QDialog):
                 self.confirm.setFocus()
                 return
         self.accept()
+
+    def _protection_changed(self, protected):
+        if not protected:
+            self.include_sessions.setChecked(False)
+        self.include_sessions.setEnabled(protected)
 
     def archive_password(self):
         return self.password.text() if self.protect.isChecked() else ""

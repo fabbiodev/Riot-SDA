@@ -5,15 +5,18 @@ import base64
 import binascii
 import io
 import json
+import math
 from pathlib import Path
 import re
 import uuid
 import zipfile
+import yaml
 
 import pyzipper
 
 from app.api.riot_api import SSO_COOKIE_NAMES
-from app.core.client_switcher import atomic_write
+from app.core.client_switcher import (atomic_write, private_owner, snapshot_can_restore,
+                                      PRIVATE_FILES, MAX_FILE, SwitchError)
 from app.core.inventory import normalize_collection
 from app.core.search import account_key
 from app.core.sessions import same_owner, timestamp
@@ -126,18 +129,63 @@ def _session(profile, record):
             "cookie_expires_at": timestamp(record.get("cookie_expires_at"))}
 
 
-def archive_bytes(accounts, sessions=None, password=""):
+def portable_client_files(profile, files):
+    """Keep only the native authorization fields, never client configuration."""
+    try:
+        if (not isinstance(files, dict) or set(files) - set(PRIVATE_FILES)
+                or not isinstance(files.get(PRIVATE_FILES[0]), bytes)
+                or len(files[PRIVATE_FILES[0]]) > MAX_FILE):
+            raise ValueError()
+        owner = str(profile.get("puuid") or "")
+        if not owner or private_owner(files).casefold() != owner.casefold():
+            raise ValueError()
+        auth = yaml.safe_load(files[PRIVATE_FILES[0]])["psl"]["authorization"]["riot-client"]
+        fields = ("id_token", "refresh_token", "last_token_creation_time", "original_token_creation_time",
+                  "max_duration_between_restores", "refresh_token_write_count", "refresh_tokens_session_id",
+                  "scopes", "claims", "is_dpop_bound")
+        auth = {key: auth[key] for key in fields if key in auth}
+        for field in ("id_token", "refresh_token", "refresh_tokens_session_id"):
+            if not _text(auth.get(field), 16000):
+                raise ValueError()
+        for field in ("last_token_creation_time", "original_token_creation_time", "max_duration_between_restores"):
+            value = auth.get(field)
+            if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+                raise ValueError()
+        if type(auth.get("refresh_token_write_count")) is not int or auth["refresh_token_write_count"] < 0:
+            raise ValueError()
+        for field in ("scopes", "claims"):
+            if (not isinstance(auth.get(field), list) or len(auth[field]) > 100
+                    or any(not _text(item, 512) for item in auth[field])):
+                raise ValueError()
+        # A device-bound grant cannot be restored on another computer.
+        if auth.get("is_dpop_bound") is not False:
+            raise ValueError()
+        return {PRIVATE_FILES[0]: json.dumps({"psl": {"authorization": {"riot-client": auth}},
+                                             "riot-login": {"persist": None}}, allow_nan=False).encode()}
+    except (ValueError, KeyError, TypeError, AttributeError, SwitchError, yaml.YAMLError):
+        raise ArchiveError("В архиве есть некорректная сессия Riot Client или она принадлежит другому аккаунту.") from None
+
+
+def archive_bytes(accounts, sessions=None, password="", *, include_sessions=False, client_sessions=None):
     if not isinstance(accounts, list) or not 1 <= len(accounts) <= MAX_ACCOUNTS:
         raise ArchiveError(f"Выберите от 1 до {MAX_ACCOUNTS} аккаунтов.")
+    if include_sessions and not password:
+        raise ArchiveError("Для экспорта сессий задайте пароль ZIP.")
     entries = []
     for account in accounts:
         profile = _validate_profile(account)
         record = (sessions or {}).get(account_key(account))
         if record is None:
             record = {"puuid": account.get("puuid"), "sso": account.get("sso", {})}
-        entries.append({"profile": profile, "session": _session(profile, record)})
+        entry = {"profile": profile, "session": _session(profile, record) if include_sessions else {}}
+        files = (client_sessions or {}).get(str(profile.get("puuid") or "").casefold()) if include_sessions else None
+        if files:
+            portable = portable_client_files(profile, files)
+            if snapshot_can_restore(portable):
+                entry["client_session"] = {name: base64.b64encode(raw).decode() for name, raw in portable.items()}
+        entries.append(entry)
     try:
-        raw = json.dumps({"format": FORMAT, "version": 1, "accounts": entries},
+        raw = json.dumps({"format": FORMAT, "version": 2, "accounts": entries},
                          ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
     except (TypeError, ValueError):
         raise ArchiveError("Не удалось подготовить данные аккаунтов.") from None
@@ -155,8 +203,8 @@ def archive_bytes(accounts, sessions=None, password=""):
     return payload
 
 
-def write_archive(path, accounts, sessions=None, password=""):
-    payload = archive_bytes(accounts, sessions, password)
+def write_archive(path, accounts, sessions=None, password="", *, include_sessions=False, client_sessions=None):
+    payload = archive_bytes(accounts, sessions, password, include_sessions=include_sessions, client_sessions=client_sessions)
     try:
         atomic_write(Path(path), payload)
     except OSError:
@@ -191,7 +239,7 @@ def read_archive(path, password=""):
                 raise ArchiveError("Данные в ZIP слишком велики.")
         data = json.loads(raw, parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
         if (not isinstance(data, dict) or data.get("format") != FORMAT or
-                type(data.get("version")) is not int or data["version"] != 1):
+                type(data.get("version")) is not int or data["version"] not in (1, 2)):
             raise ArchiveError("Формат архива Riot SDA не поддерживается.")
         entries = data.get("accounts")
         if not isinstance(entries, list) or not 1 <= len(entries) <= MAX_ACCOUNTS:
@@ -207,7 +255,27 @@ def read_archive(path, password=""):
                 raise ArchiveError("В ZIP есть некорректная сессия.")
             if record and not same_owner(profile, record):
                 raise ArchiveError("Сессия в ZIP принадлежит другому аккаунту.")
-            result.append({"profile": profile, "session": _session(profile, record)})
+            native = entry.get("client_session", {})
+            if not isinstance(native, dict):
+                raise ArchiveError("В ZIP есть некорректная сессия Riot Client.")
+            if data["version"] == 2 and (record or native) and (not info.flag_bits & 1
+                    or info.wz_aes_version is None or info.wz_aes_strength != 3):
+                raise ArchiveError("Сессии можно импортировать только из ZIP с защитой AES-256.")
+            files = {}
+            if native:
+                if data["version"] != 2 or set(native) != {PRIVATE_FILES[0]}:
+                    raise ArchiveError("В ZIP есть некорректная сессия Riot Client.")
+                encoded = native[PRIVATE_FILES[0]]
+                if not isinstance(encoded, str) or len(encoded) > 2 * MAX_FILE:
+                    raise ArchiveError("В ZIP есть некорректная сессия Riot Client.")
+                try:
+                    decoded = base64.b64decode(encoded, validate=True)
+                except (ValueError, binascii.Error):
+                    raise ArchiveError("В ZIP есть некорректная сессия Riot Client.") from None
+                files = portable_client_files(profile, {PRIVATE_FILES[0]: decoded})
+                if not snapshot_can_restore(files):
+                    files = {}
+            result.append({"profile": profile, "session": _session(profile, record), "client_session": files})
         return result
     except ArchiveError:
         raise

@@ -70,6 +70,8 @@ class SessionStore:
         payload = {key: {field: value for field, value in record.items() if field in allowed}
                    for key, record in sessions.items()}
         encrypted = _dpapi(json.dumps({"version": 1, "sessions": payload}).encode("utf-8"))
+        if len(encrypted) > 4 * 1024 * 1024:
+            raise VaultError("Сессии слишком велики для одного хранилища. Импортируйте меньше аккаунтов.")
         temporary = None
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)

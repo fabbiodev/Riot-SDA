@@ -58,8 +58,9 @@ from app.core import debug_log
 from app.core.debug_log import mask
 from app.core.search import account_key
 from app.core.sessions import SessionManager
-from app.core.session_store import MemorySessionStore
+from app.core.session_store import MemorySessionStore, VaultError
 from app.core.client_sessions import ClientSessionManager
+from app.core.client_switcher import capture_current, SwitchError
 from app.core.account_browser import AccountBrowserManager
 from app.core.account_identity import AccountIdentityManager
 from app.core.account_details import AccountDetailsManager, MemoryDetailsStore
@@ -1284,6 +1285,7 @@ class MainWindow(QMainWindow):
             return
         accounts = [current] if dialog.scope.currentData() == "selected" else self.accounts
         password = dialog.archive_password()
+        include_sessions = dialog.include_sessions.isChecked()
         dialog.password.clear()
         dialog.confirm.clear()
         dialog.deleteLater()
@@ -1293,8 +1295,19 @@ class MainWindow(QMainWindow):
         if not path.lower().endswith(".zip"):
             path += ".zip"
         try:
-            write_archive(path, accounts, self.sessions.sessions, password)
-        except ArchiveError as exc:
+            native_sessions = {}
+            if include_sessions:
+                with self.client_sessions.native.exclusive():
+                    capture_current(self.client_sessions.native, self.client_sessions.vault, self.accounts)
+                    for account in accounts:
+                        owner = str(account.get("puuid") or "").casefold()
+                        if owner:
+                            files = self.client_sessions.vault.files(owner)
+                            if files:
+                                native_sessions[owner] = files
+            write_archive(path, accounts, self.sessions.sessions, password,
+                          include_sessions=include_sessions, client_sessions=native_sessions)
+        except (ArchiveError, SwitchError) as exc:
             show_error(self, "Экспорт ZIP", str(exc))
             return
         self.toast.popup(f"ZIP сохранён · аккаунтов: {len(accounts)}")
@@ -1328,14 +1341,53 @@ class MainWindow(QMainWindow):
         if not added:
             self.toast.popup(f"Аккаунты уже добавлены · пропущено: {skipped}")
             return
-        original = list(self.accounts)
-        self.accounts.extend(entry["profile"] for entry in added)
+        original_sessions = copy.deepcopy(self.sessions.sessions)
+        imported_sessions = copy.deepcopy(original_sessions)
+        for entry in added:
+            account, record = entry["profile"], entry["session"]
+            if record:
+                imported_sessions[account_key(account)] = self.sessions._record(
+                    account, record["sso"], record.get("cookie_expires_at"))
+        native_sessions = {entry["profile"]["puuid"]: entry["client_session"]
+                           for entry in added if entry.get("client_session")}
+        qr_saved = native_saved = False
+        original_native = None
         try:
-            save_accounts(self.accounts)
-        except OSError:
-            self.accounts[:] = original
-            show_error(self, "Импорт ZIP", "Не удалось сохранить аккаунты на этом компьютере.")
+            with self.client_sessions.native.exclusive():
+                try:
+                    if native_sessions:
+                        original_native = self.client_sessions.vault.records()
+                        self.client_sessions.vault.put_many(native_sessions)
+                        native_saved = True
+                    if imported_sessions != original_sessions:
+                        self.sessions.store.save(imported_sessions)
+                        qr_saved = True
+                    save_accounts(self.accounts + [entry["profile"] for entry in added])
+                except (OSError, VaultError, SwitchError):
+                    # The profiles commit last. Roll back earlier vault writes
+                    # while the switch mutex still excludes background workers.
+                    rollback_errors = []
+                    if qr_saved:
+                        try:
+                            self.sessions.store.save(original_sessions)
+                        except VaultError:
+                            rollback_errors.append("SSO")
+                    if native_saved:
+                        try:
+                            self.client_sessions.vault._write(self.client_sessions.vault.path,
+                                                             {"sessions": original_native})
+                        except SwitchError:
+                            rollback_errors.append("Riot Client")
+                    if rollback_errors:
+                        raise SwitchError("Импорт профилей не завершён. Не удалось откатить добавленные сессии: "
+                                          + ", ".join(rollback_errors)) from None
+                    raise
+        except (OSError, VaultError, SwitchError) as exc:
+            message = str(exc) if isinstance(exc, SwitchError) else "Не удалось сохранить аккаунты и сессии на этом компьютере."
+            show_error(self, "Импорт ZIP", message)
             return
+        self.accounts.extend(entry["profile"] for entry in added)
+        self.sessions.sessions = imported_sessions
         self.dashboard.selected_key = account_key(added[0]["profile"])
         self._populate()
         for entry in added:
@@ -1343,9 +1395,8 @@ class MainWindow(QMainWindow):
             if record:
                 if account.get("seed"):
                     self._pending_zip_push.add(account_key(account))
-                # Re-mint and verify the owner normally; no cached access token
-                # from an untrusted archive is installed as a ready session.
-                self.sessions.put(account, record["sso"], record.get("cookie_expires_at"))
+        self.sessions.changed.emit()
+        self.sessions.poll()
         if self._rank_auto_enabled:
             self._queue_rank_refresh([entry["profile"] for entry in added])
         self.toast.popup(f"Импортировано: {len(added)} · уже добавлено: {skipped}")

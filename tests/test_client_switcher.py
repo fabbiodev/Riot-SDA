@@ -216,12 +216,12 @@ class VaultAndSwitchTests(unittest.TestCase):
         self.assertIsNone(self.vault.recovery_files())
         self.assertEqual(self.native.restores, [self.target])
 
-    def test_failed_login_rolls_back_without_revoking_previous_session(self):
+    def test_failed_login_restores_previous_session_and_leaves_launcher_closed(self):
         original = dict(self.native.files)
         self.native.fail_wait = True
         with self.assertRaises(SwitchError): switch_client(self.native, self.vault, ACCOUNT, [ACCOUNT, OTHER])
         self.assertEqual(self.native.files, original)
-        self.assertEqual(self.native.owner(), OTHER["puuid"])
+        self.assertFalse(self.native.running)
         self.assertIsNone(self.vault.recovery_files())
         self.assertIsNone(self.vault.files(ACCOUNT["puuid"]))  # Updating SSO can prepare a new session.
 
@@ -237,7 +237,7 @@ class VaultAndSwitchTests(unittest.TestCase):
         with patch.object(self.native, "wait_owner", side_effect=SwitchError("startup timed out")), self.assertRaises(SwitchError):
             switch_client(self.native, self.vault, ACCOUNT, [ACCOUNT, OTHER])
         self.assertIsNotNone(self.vault.files(ACCOUNT["puuid"]))
-        self.assertEqual(self.native.owner(), OTHER["puuid"])
+        self.assertFalse(self.native.running)
 
     def test_stable_login_screen_is_distinguished_from_startup_and_timeout(self):
         native = NativeClient()
@@ -271,6 +271,7 @@ class VaultAndSwitchTests(unittest.TestCase):
         self.native.fail_restore = False
         self.assertTrue(recover(self.native, self.vault))
         self.assertEqual(self.native.files, original)
+        self.assertFalse(self.native.running)
         self.assertIsNone(self.vault.recovery_files())
 
     def test_running_game_prevents_process_stop_and_file_changes(self):
@@ -437,16 +438,6 @@ class ClientManagerTests(unittest.TestCase):
             switch.assert_not_called()
             self.manager.league_settings.commit_switch.assert_not_called()
 
-    def test_rejected_cached_session_refreshes_once_and_retries_automatically(self):
-        self.manager.vault.put(ACCOUNT["puuid"], generated_snapshot(tokens()))
-        with patch("app.core.client_sessions.create_client_session", return_value=tokens()) as create, \
-                patch("app.core.client_sessions.switch_client", side_effect=[ClientSessionRejected("revoked"), None]) as switch:
-            self.manager.launch(ACCOUNT)
-            self.wait_done()
-            create.assert_called_once()
-            self.assertEqual(switch.call_count, 2)
-            self.assertEqual(self.manager.info[account_key(ACCOUNT)]["status"], "ready")
-
     def test_rejection_of_newly_created_session_does_not_loop(self):
         with patch("app.core.client_sessions.create_client_session", return_value=tokens()) as create, \
                 patch("app.core.client_sessions.switch_client", side_effect=ClientSessionRejected("new rejected")) as switch:
@@ -456,44 +447,38 @@ class ClientManagerTests(unittest.TestCase):
             switch.assert_called_once()
             self.assertEqual(self.manager.info[account_key(ACCOUNT)]["status"], "error")
 
-    def test_real_switch_rollback_and_retry_commit_settings_only_after_confirmed_success(self):
+    def test_rejection_restores_previous_session_without_retry_or_new_settings(self):
         self.native.files = generated_snapshot(tokens(OTHER["puuid"]))
         self.native.running = True
         self.manager.set_accounts([ACCOUNT, OTHER])
         self.manager.vault.put(ACCOUNT["puuid"], generated_snapshot(tokens()))
         settings = self.manager.league_settings = Mock()
+        original = dict(self.native.files)
+        launched = Mock()
+        self.manager.launched.connect(launched)
         with patch("app.core.client_sessions.create_client_session", return_value=tokens()) as create, \
-                patch.object(self.native, "wait_owner", side_effect=[ClientSessionRejected("revoked"), None]) as wait:
+                patch.object(self.native, "wait_owner", side_effect=ClientSessionRejected("revoked")) as wait:
             self.manager.launch(ACCOUNT, preserve_settings=True)
             self.wait_done()
-            create.assert_called_once()
-            self.assertEqual(wait.call_count, 2)
-        self.assertEqual(self.native.owner(), ACCOUNT["puuid"])
+            wait.assert_called_once()
+            self.manager.enabled = True
+            self.manager.next_request = 0
+            self.manager.poll()
+            self.wait_done()
+            create.assert_not_called()
+        self.assertFalse(self.native.running)
+        self.assertEqual(self.native.files, original)
         self.assertIsNone(self.manager.vault.recovery_files())
-        self.assertEqual(len(self.native.restores), 3)  # Rejected target, rollback, fresh target.
+        self.assertEqual(len(self.native.restores), 2)  # Rejected target and rollback.
+        self.assertEqual(self.manager.info[account_key(ACCOUNT)]["status"], "error")
+        launched.assert_not_called()
         settings.prepare_switch.assert_called_once()
-        settings.commit_switch.assert_called_once()
+        settings.commit_switch.assert_not_called()
 
-    def test_timeout_does_not_refresh_and_revoked_sso_requires_normal_login(self):
+    def test_timeout_does_not_refresh(self):
         self.manager.vault.put(ACCOUNT["puuid"], generated_snapshot(tokens()))
         with patch("app.core.client_sessions.create_client_session") as create, \
                 patch("app.core.client_sessions.switch_client", side_effect=SwitchError("startup timeout")):
-            self.manager.launch(ACCOUNT)
-            self.wait_done()
-            create.assert_not_called()
-        with patch("app.core.client_sessions.create_client_session", side_effect=ClientLoginRequired("interactive login required")) as create, \
-                patch("app.core.client_sessions.switch_client", side_effect=ClientSessionRejected("revoked")) as switch:
-            self.manager.launch(ACCOUNT)
-            self.wait_done()
-            create.assert_called_once()
-            switch.assert_called_once()
-            self.assertEqual(self.manager.info[account_key(ACCOUNT)]["status"], "error")
-
-    def test_forgotten_source_is_not_used_for_automatic_retry(self):
-        self.manager.vault.put(ACCOUNT["puuid"], generated_snapshot(tokens()))
-        self.sessions.forget(ACCOUNT)
-        with patch("app.core.client_sessions.create_client_session") as create, \
-                patch("app.core.client_sessions.switch_client", side_effect=ClientSessionRejected("revoked")):
             self.manager.launch(ACCOUNT)
             self.wait_done()
             create.assert_not_called()

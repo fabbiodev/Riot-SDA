@@ -4,7 +4,10 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import time
 import unittest
+import base64
+from contextlib import nullcontext
 from unittest.mock import patch
 import zipfile
 
@@ -16,6 +19,8 @@ from app.core.account_archive import (archive_bytes, write_archive, read_archive
                                       ArchiveError, ArchivePasswordRequired, ArchivePasswordError)
 from app.core.search import account_key
 from app.core.storage import load_accounts, save_accounts
+from app.core.client_switcher import ClientVault, generated_snapshot, PRIVATE_FILES, private_owner, SwitchError
+from app.core.session_store import VaultError, SessionStore
 from app.ui.archive_dialog import ArchiveExportDialog
 from app.ui.main_window import MainWindow
 
@@ -30,6 +35,14 @@ def manifest(entries):
     return json.dumps({"format": FORMAT, "version": 1, "accounts": entries}, ensure_ascii=False).encode()
 
 
+def native_files(owner=ACCOUNT["puuid"], created_at=None):
+    created_at = created_at or time.time()
+    payload = {"sub": owner, "aud": "riot-client", "iss": "https://auth.riotgames.com", "exp": created_at + 3600}
+    token = "header." + base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=") + ".signature"
+    return generated_snapshot({"puuid": owner, "id_token": token, "refresh_token": "synthetic-native-refresh",
+                               "created_at": created_at, "scopes": ["openid", "offline_access"]})
+
+
 class AccountArchiveTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
@@ -42,14 +55,14 @@ class AccountArchiveTests(unittest.TestCase):
         with zipfile.ZipFile(self.path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
             archive.writestr(name, content)
 
-    def test_plain_and_aes_unicode_password_roundtrip_preserve_profile_and_sso(self):
+    def test_plain_profiles_and_aes_sessions_roundtrip(self):
         source = dict(ACCOUNT, personal_details={"email": "private@example.invalid"}, access_token="never-export")
         sessions = {account_key(source): {"puuid": source["puuid"], "status": "ready",
                     "sso": {"ssid": "synthetic-cookie", "unrelated": "excluded"},
                     "access_token": "never-export", "cookie_expires_at": 10**10}}
         original = copy.deepcopy(source)
         for password in ("", "пароль 🔐"):
-            write_archive(self.path, [source], sessions, password)
+            write_archive(self.path, [source], sessions, password, include_sessions=bool(password))
             with pyzipper.AESZipFile(str(self.path)) as archive:
                 info = archive.infolist()[0]
                 self.assertEqual(bool(info.flag_bits & 1), bool(password))
@@ -66,8 +79,76 @@ class AccountArchiveTests(unittest.TestCase):
             self.assertNotEqual(profile["local_id"], source["local_id"])
             self.assertEqual(len(profile["games"]["lol"]["skins"]), 1)
             self.assertEqual(profile["games"]["lol"]["characters"][0]["skin_ids"], ["1"])
-            self.assertEqual(entries[0]["session"]["sso"], {"ssid": "synthetic-cookie"})
+            self.assertEqual(entries[0]["session"], {"puuid": source["puuid"], "sso": {"ssid": "synthetic-cookie"},
+                                                  "cookie_expires_at": 10**10} if password else {})
         self.assertEqual(source, original)
+
+    def test_sessions_require_password_and_explicit_export(self):
+        account = dict(ACCOUNT, sso={"ssid": "synthetic-cookie"})
+        files = native_files()
+        with self.assertRaises(ArchiveError):
+            archive_bytes([account], include_sessions=True, client_sessions={ACCOUNT["puuid"]: files})
+        write_archive(self.path, [account], client_sessions={ACCOUNT["puuid"]: files})
+        with zipfile.ZipFile(self.path) as archive:
+            self.assertNotIn(b"synthetic-cookie", archive.read("accounts.json"))
+            self.assertNotIn(b"synthetic-native-refresh", archive.read("accounts.json"))
+        self.assertEqual(read_archive(self.path)[0]["session"], {})
+        write_archive(self.path, [account], password="password")
+        self.assertEqual(read_archive(self.path, "password")[0]["session"], {})
+
+    def test_native_session_roundtrip_preserves_owner_and_restore_window_only(self):
+        files = native_files()
+        doc = json.loads(files[PRIVATE_FILES[0]])
+        doc["unrelated-settings"] = {"path": "never-export"}
+        files[PRIVATE_FILES[0]] = json.dumps(doc).encode()
+        files[PRIVATE_FILES[1]] = b"never-export"
+        write_archive(self.path, [ACCOUNT], password="password", include_sessions=True,
+                      client_sessions={ACCOUNT["puuid"]: files})
+        incoming = read_archive(self.path, "password")[0]["client_session"]
+        self.assertEqual(private_owner(incoming), ACCOUNT["puuid"])
+        self.assertEqual(set(incoming), {PRIVATE_FILES[0]})
+        self.assertNotIn(b"never-export", incoming[PRIVATE_FILES[0]])
+        restored = json.loads(incoming[PRIVATE_FILES[0]])["psl"]["authorization"]["riot-client"]
+        self.assertEqual(restored, doc["psl"]["authorization"]["riot-client"])
+
+    def test_wrong_owner_and_device_bound_native_sessions_are_rejected(self):
+        files = native_files("other-owner")
+        with self.assertRaises(ArchiveError):
+            archive_bytes([ACCOUNT], password="password", include_sessions=True,
+                          client_sessions={ACCOUNT["puuid"]: files})
+        files = native_files()
+        doc = json.loads(files[PRIVATE_FILES[0]])
+        doc["psl"]["authorization"]["riot-client"]["is_dpop_bound"] = True
+        files[PRIVATE_FILES[0]] = json.dumps(doc).encode()
+        with self.assertRaises(ArchiveError):
+            archive_bytes([ACCOUNT], password="password", include_sessions=True,
+                          client_sessions={ACCOUNT["puuid"]: files})
+
+    def test_expired_native_sessions_are_not_exported_or_revived(self):
+        files = native_files(created_at=time.time() - 7200)
+        write_archive(self.path, [ACCOUNT], password="password", include_sessions=True,
+                      client_sessions={ACCOUNT["puuid"]: files})
+        self.assertEqual(read_archive(self.path, "password")[0]["client_session"], {})
+
+    def test_old_sso_archives_still_import_but_new_plain_sessions_are_rejected(self):
+        entry = {"profile": ACCOUNT, "session": {"puuid": ACCOUNT["puuid"], "sso": {"ssid": "synthetic-cookie"}}}
+        self.plain(manifest([entry]))
+        self.assertEqual(read_archive(self.path)[0]["session"]["sso"]["ssid"], "synthetic-cookie")
+        data = json.loads(manifest([entry])); data["version"] = 2
+        self.plain(json.dumps(data).encode())
+        with self.assertRaises(ArchiveError):
+            read_archive(self.path, "unused-password")
+
+    def test_new_native_manifest_is_validated_before_any_import(self):
+        entry = {"profile": ACCOUNT, "client_session": {PRIVATE_FILES[0]: base64.b64encode(native_files()[PRIVATE_FILES[0]]).decode()}}
+        for malformed in ("invalid-base64!", base64.b64encode(native_files("other")[PRIVATE_FILES[0]]).decode()):
+            entry["client_session"][PRIVATE_FILES[0]] = malformed
+            data = {"format": FORMAT, "version": 2, "accounts": [{"profile": ACCOUNT}, entry]}
+            with pyzipper.AESZipFile(self.path, "w", encryption=pyzipper.WZ_AES) as archive:
+                archive.setpassword(b"password")
+                archive.writestr("accounts.json", json.dumps(data).encode())
+            with self.assertRaises(ArchiveError):
+                read_archive(self.path, "password")
 
     def test_seedless_profiles_and_revoked_or_foreign_sessions(self):
         profile = {"name": "Profile#Tag", "puuid": "owner", "seed": None, "login": ""}
@@ -133,6 +214,20 @@ class AccountArchiveTests(unittest.TestCase):
             save_accounts([copy.deepcopy(ACCOUNT)])
             self.assertEqual(len(load_accounts()[0]["games"]["lol"]["skins"]), 1)
 
+    def test_import_cannot_write_a_vault_larger_than_its_reader_accepts(self):
+        store = SessionStore(Path(self.directory.name) / "qr-sessions.dpapi")
+        store.path.write_bytes(b"previous vault")
+        with patch("app.core.session_store._dpapi", return_value=b"x" * (4 * 1024 * 1024 + 1)), \
+                self.assertRaises(VaultError):
+            store.save({})
+        self.assertEqual(store.path.read_bytes(), b"previous vault")
+        vault = ClientVault(self.directory.name)
+        vault.path.write_bytes(b"previous native vault")
+        with patch("app.core.client_switcher._dpapi", return_value=b"x" * 100), \
+                patch("app.core.client_switcher.MAX_FILE", 1), self.assertRaises(SwitchError):
+            vault._write(vault.path, {"sessions": {}})
+        self.assertEqual(vault.path.read_bytes(), b"previous native vault")
+
 
 class AccountArchiveUiTests(unittest.TestCase):
     @classmethod
@@ -149,6 +244,8 @@ class AccountArchiveUiTests(unittest.TestCase):
         dialog._save()
         self.assertIn("не совпадают", dialog.error.text())
         dialog.protect.setChecked(False)
+        self.assertFalse(dialog.include_sessions.isChecked())
+        self.assertFalse(dialog.include_sessions.isEnabled())
         dialog._save()
         self.assertEqual(dialog.result(), QDialog.DialogCode.Accepted)
         self.assertEqual(dialog.archive_password(), "")
@@ -172,3 +269,70 @@ class AccountArchiveUiTests(unittest.TestCase):
             win._stop_rank_refresh()
             win.deleteLater()
             self.app.processEvents()
+
+    def test_native_import_is_reprotected_and_duplicates_are_skipped(self):
+        with tempfile.TemporaryDirectory() as directory, patch("app.ui.main_window.FcmService"), \
+                patch("app.ui.main_window.save_accounts"):
+            win = MainWindow(accounts=[], start_services=False)
+            self.addCleanup(win.deleteLater)
+            self.addCleanup(win.timer.stop)
+            self.addCleanup(win._stop_rank_refresh)
+            win.client_sessions.vault = ClientVault(directory)
+            win.client_sessions.native.exclusive = nullcontext
+            incoming = copy.deepcopy(ACCOUNT)
+            files = native_files()
+            win._apply_zip_import([{"profile": incoming, "session": {}, "client_session": files}])
+            self.assertEqual(len(win.accounts), 1)
+            self.assertEqual(win.client_sessions.vault.files(ACCOUNT["puuid"]), files)
+            self.assertNotIn(b"synthetic-native-refresh", win.client_sessions.vault.path.read_bytes())
+            win._apply_zip_import([{"profile": incoming, "session": {}, "client_session": files}])
+            self.assertEqual(len(win.accounts), 1)
+
+    def test_export_button_saves_all_profiles_and_both_session_types(self):
+        with tempfile.TemporaryDirectory() as directory, patch("app.ui.main_window.FcmService"), \
+                patch("app.ui.main_window.capture_current"):
+            win = MainWindow(accounts=[copy.deepcopy(ACCOUNT), {"name": "Other#Tag", "puuid": "other-owner"}],
+                             start_services=False)
+            self.addCleanup(win.deleteLater)
+            self.addCleanup(win.timer.stop)
+            self.addCleanup(win._stop_rank_refresh)
+            win.client_sessions.vault = ClientVault(directory)
+            win.client_sessions.native.exclusive = nullcontext
+            win.client_sessions.vault.put(ACCOUNT["puuid"], native_files())
+            win.sessions.put(ACCOUNT, {"ssid": "synthetic-cookie"})
+            dialog = ArchiveExportDialog(2, ACCOUNT)
+            dialog.password.setText("password")
+            dialog.confirm.setText("password")
+            path = Path(directory) / "export.zip"
+            with patch("app.ui.main_window.ArchiveExportDialog", return_value=dialog), \
+                    patch.object(dialog, "exec", return_value=QDialog.DialogCode.Accepted), \
+                    patch("app.ui.main_window.QFileDialog.getSaveFileName", return_value=(str(path), "")):
+                win._export_zip_accounts()
+            entries = read_archive(path, "password")
+            self.assertEqual(len(entries), 2)
+            self.assertEqual(entries[0]["session"]["sso"], {"ssid": "synthetic-cookie"})
+            self.assertEqual(private_owner(entries[0]["client_session"]), ACCOUNT["puuid"])
+
+    def test_failed_import_rolls_back_both_vaults_and_preserves_existing_profiles(self):
+        with tempfile.TemporaryDirectory() as directory, patch("app.ui.main_window.FcmService"), \
+                patch("app.ui.main_window.save_accounts", side_effect=OSError("disk full")), \
+                patch("app.ui.main_window.show_error") as error:
+            win = MainWindow(accounts=[copy.deepcopy(ACCOUNT)], start_services=False)
+            self.addCleanup(win.deleteLater)
+            self.addCleanup(win.timer.stop)
+            self.addCleanup(win._stop_rank_refresh)
+            win.client_sessions.vault = ClientVault(directory)
+            win.client_sessions.native.exclusive = nullcontext
+            win.client_sessions.vault.put(ACCOUNT["puuid"], native_files())
+            previous = win.client_sessions.vault.records()
+            incoming = {"name": "New#Tag", "puuid": "new-owner", "local_id": "new-local"}
+            original_qr = copy.deepcopy(win.sessions.sessions)
+            with patch.object(win.sessions.store, "save") as save:
+                win._apply_zip_import([{"profile": incoming, "session": {"sso": {"ssid": "synthetic-cookie"}},
+                                       "client_session": native_files("new-owner")}])
+                self.assertEqual(save.call_count, 2)
+                self.assertEqual(save.call_args.args[0], original_qr)
+            self.assertEqual(win.client_sessions.vault.records(), previous)
+            self.assertEqual(win.sessions.sessions, original_qr)
+            self.assertEqual(len(win.accounts), 1)
+            error.assert_called_once()
