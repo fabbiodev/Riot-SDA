@@ -124,7 +124,7 @@ class ConfigTransferTests(unittest.TestCase):
         lockfile = self.root / "lockfile"
         lockfile.write_text("LeagueClient:123:12345:synthetic-password:https", encoding="utf-8")
         client = LocalClient.from_lockfile(lockfile)
-        self.assertEqual(client.config_dir, self.config)
+        self.assertEqual(client.config_dir, self.config.resolve())
         client.session.close()
 
 
